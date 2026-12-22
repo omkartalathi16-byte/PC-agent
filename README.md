@@ -170,3 +170,19 @@ Licensed under the Apache License, Version 2.0. You may use, modify and
 distribute this software, including commercially, provided you keep the
 copyright and attribution notices intact, mark any changes you make, and
 include the license text. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+## Eyes (test branch)
+
+Text-first GUI observation so an AI assistant does not burn vision tokens on
+screenshots every step:
+
+- `GET /windows` — visible windows with title, class, pid, rect, foreground.
+- `GET /ui-tree?hwnd=` — compact child-control tree (`@eN` refs, role, name, rect).
+- `GET /observe` — tries the text tree first; only if it is too sparse to
+  verify does it fall back to a downscaled JPEG screenshot, with
+  `fallback_reason`, scale and origin metadata.
+- `GET /screenshot?max_width=1024` — explicit screenshot fallback.
+- `POST /click`, `POST /type`, `POST /key` — SendInput injection.
+
+Phase 2: full UI Automation tree/invoke for custom-rendered apps, then a
+Chrome DevTools proxy for web tasks. Screenshots stay the last resort.

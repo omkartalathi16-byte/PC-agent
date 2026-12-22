@@ -694,6 +694,13 @@ fn handle(config: &Config, req: &Request) -> (u16, Json) {
         ("POST", "/fs/move") => fs_move(req),
         ("GET", "/processes") => processes(),
         ("POST", "/process/kill") => process_kill(req),
+        ("GET", "/windows") => eyes_windows(),
+        ("GET", "/ui-tree") => eyes_tree(req),
+        ("GET", "/observe") => eyes_observe(req),
+        ("GET", "/screenshot") => eyes_screenshot(req),
+        ("POST", "/click") => eyes_click(req),
+        ("POST", "/type") => eyes_type(req),
+        ("POST", "/key") => eyes_key(req),
         _ => (404, error(format!("no such route: {} {}", req.method, req.path))),
     }
 }
@@ -1041,4 +1048,355 @@ mod tests {
         let result = run_command("default", command, None, 1).expect("exec");
         assert!(result.timed_out);
     }
+    #[test]
+    fn eyes_scaling_and_fallback() {
+        assert_eq!(scaled_dims(1920, 1080, 1024), (1024, 576));
+        assert_eq!(scaled_dims(800, 600, 1024), (800, 600));
+        assert_eq!(observe_mode(50, 20), "text");
+        assert_eq!(observe_mode(1, 0), "screenshot");
+        assert_eq!(observe_mode(10, 1), "screenshot");
+    }
+
+    #[test]
+    fn eyes_bmp_and_base64() {
+        let px = vec![0u8; 4 * 4 * 4];
+        let bmp = bmp_encode(&px, 4, 4);
+        assert_eq!(&bmp[0..2], b"BM");
+        assert_eq!(bmp.len(), 54 + 12 * 4);
+        assert_eq!(base64(b"hello"), "aGVsbG8=");
+        assert!(est_tokens(4000) > est_tokens(400));
+    }
+
+}
+
+// ---------------------------------------------------------------------------
+// Eyes: text-first GUI observation, screenshot only as fallback.
+// Text tree uses Win32 child-window enumeration (zero crates, tiny RAM);
+// full UI Automation is the planned phase 2 for custom-rendered apps.
+// ---------------------------------------------------------------------------
+
+fn scaled_dims(w: u32, h: u32, max_w: u32) -> (u32, u32) {
+    if w == 0 || h == 0 || max_w == 0 || w <= max_w { return (w.max(1), h.max(1)); }
+    (max_w, ((h as u64 * max_w as u64) / w as u64).max(1) as u32)
+}
+
+fn base64(data: &[u8]) -> String {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    for c in data.chunks(3) {
+        let b = [c[0], *c.get(1).unwrap_or(&0), *c.get(2).unwrap_or(&0)];
+        out.push(T[(b[0] >> 2) as usize] as char);
+        out.push(T[(((b[0] & 3) << 4) | (b[1] >> 4)) as usize] as char);
+        out.push(if c.len() > 1 { T[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char } else { '=' });
+        out.push(if c.len() > 2 { T[(b[2] & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+/// 24-bit BMP from top-down BGRA pixels. BMP is larger than JPEG but needs
+/// zero encoder dependencies; downscaling keeps payloads bounded.
+fn bmp_encode(bgra: &[u8], w: u32, h: u32) -> Vec<u8> {
+    let row = ((w * 3 + 3) / 4 * 4) as usize;
+    let img = row * h as usize;
+    let mut out = Vec::with_capacity(54 + img);
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&((54 + img) as u32).to_le_bytes());
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&54u32.to_le_bytes());
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(w as i32).to_le_bytes());
+    out.extend_from_slice(&(-(h as i32)).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&24u16.to_le_bytes());
+    out.extend_from_slice(&[0; 24]);
+    out.extend_from_slice(&(img as u32).to_le_bytes());
+    out.extend_from_slice(&[0; 16]);
+    // header is 54 bytes: fix size fields written above by truncation check
+    out.truncate(54);
+    for y in 0..h as usize {
+        let start = out.len();
+        for x in 0..w as usize {
+            let i = (y * w as usize + x) * 4;
+            if i + 2 < bgra.len() { out.extend_from_slice(&[bgra[i], bgra[i + 1], bgra[i + 2]]); }
+            else { out.extend_from_slice(&[0, 0, 0]); }
+        }
+        while out.len() - start < row { out.push(0); }
+    }
+    out
+}
+
+/// Fallback decision: text is enough when the tree has named controls.
+fn observe_mode(total: usize, named: usize) -> &'static str {
+    if total >= 3 && named >= 2 { "text" } else { "screenshot" }
+}
+
+fn est_tokens(bytes: usize) -> u64 { (bytes as u64 + 3) / 4 }
+
+#[cfg(not(windows))]
+fn eyes_unsupported() -> (u16, Json) { (501, error("eyes endpoints require Windows")) }
+
+#[cfg(windows)]
+mod win {
+    use std::ffi::c_void;
+    pub type Hwnd = *mut c_void;
+    #[repr(C)] #[derive(Clone, Copy, Default)]
+    pub struct Rect { pub left: i32, pub top: i32, pub right: i32, pub bottom: i32 }
+    #[repr(C)] #[derive(Clone, Copy, Default)]
+    pub struct BitmapInfoHeader { pub size: u32, pub width: i32, pub height: i32, pub planes: u16, pub bit_count: u16, pub compression: u32, pub size_image: u32, pub x_ppm: i32, pub y_ppm: i32, pub clr_used: u32, pub clr_important: u32 }
+    #[repr(C)] #[derive(Clone, Copy, Default)]
+    pub struct BitmapInfo { pub header: BitmapInfoHeader, pub colors: [u32; 3] }
+    #[repr(C)] #[derive(Clone, Copy, Default)]
+    pub struct MouseInput { pub dx: i32, pub dy: i32, pub mouse_data: u32, pub flags: u32, pub time: u32, pub extra: usize }
+    #[repr(C)] #[derive(Clone, Copy, Default)]
+    pub struct KeyInput { pub vk: u16, pub scan: u16, pub flags: u32, pub time: u32, pub extra: usize }
+    #[repr(C)] #[derive(Clone, Copy)]
+    pub union InputUnion { pub mouse: MouseInput, pub key: KeyInput }
+    #[repr(C)] #[derive(Clone, Copy)]
+    pub struct Input { pub kind: u32, pub u: InputUnion }
+    pub type EnumProc = unsafe extern "system" fn(Hwnd, isize) -> i32;
+    #[link(name = "user32")]
+    extern "system" {
+        pub fn EnumWindows(p: EnumProc, l: isize) -> i32;
+        pub fn EnumChildWindows(h: Hwnd, p: EnumProc, l: isize) -> i32;
+        pub fn GetWindowTextW(h: Hwnd, buf: *mut u16, max: i32) -> i32;
+        pub fn GetClassNameW(h: Hwnd, buf: *mut u16, max: i32) -> i32;
+        pub fn GetWindowRect(h: Hwnd, r: *mut Rect) -> i32;
+        pub fn IsWindowVisible(h: Hwnd) -> i32;
+        pub fn GetForegroundWindow() -> Hwnd;
+        pub fn GetWindowThreadProcessId(h: Hwnd, pid: *mut u32) -> u32;
+        pub fn GetDC(h: Hwnd) -> *mut c_void;
+        pub fn ReleaseDC(h: Hwnd, dc: *mut c_void) -> i32;
+        pub fn GetSystemMetrics(i: i32) -> i32;
+        pub fn SendInput(n: u32, inputs: *const Input, size: i32) -> u32;
+        pub fn SetProcessDpiAwarenessContext(ctx: isize) -> i32;
+    }
+    #[link(name = "gdi32")]
+    extern "system" {
+        pub fn CreateCompatibleDC(dc: *mut c_void) -> *mut c_void;
+        pub fn CreateCompatibleBitmap(dc: *mut c_void, w: i32, h: i32) -> *mut c_void;
+        pub fn SelectObject(dc: *mut c_void, obj: *mut c_void) -> *mut c_void;
+        pub fn StretchBlt(dst: *mut c_void, x: i32, y: i32, w: i32, h: i32, src: *mut c_void, sx: i32, sy: i32, sw: i32, sh: i32, rop: u32) -> i32;
+        pub fn GetDIBits(dc: *mut c_void, bmp: *mut c_void, start: u32, lines: u32, bits: *mut c_void, info: *mut BitmapInfo, usage: u32) -> i32;
+        pub fn DeleteObject(obj: *mut c_void) -> i32;
+        pub fn DeleteDC(dc: *mut c_void) -> i32;
+    }
+    pub fn text(h: Hwnd, class: bool) -> String {
+        let mut buf = [0u16; 512];
+        let n = unsafe { if class { GetClassNameW(h, buf.as_mut_ptr(), 512) } else { GetWindowTextW(h, buf.as_mut_ptr(), 512) } };
+        if n <= 0 { String::new() } else { String::from_utf16_lossy(&buf[..n as usize]) }
+    }
+    pub fn rect(h: Hwnd) -> Rect { let mut r = Rect::default(); unsafe { GetWindowRect(h, &mut r) }; r }
+}
+
+#[cfg(windows)]
+fn collect_windows() -> Vec<Json> {
+    use win::*;
+    unsafe extern "system" fn cb(h: Hwnd, l: isize) -> i32 {
+        let v = &mut *(l as *mut Vec<Json>);
+        if IsWindowVisible(h) != 0 {
+            let title = text(h, false);
+            if !title.is_empty() {
+                let r = rect(h);
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(h, &mut pid);
+                v.push(obj(vec![
+                    ("hwnd", n(h as usize as u64)), ("title", s(title)),
+                    ("class", s(text(h, true))), ("pid", n(pid as u64)),
+                    ("x", Json::Num(r.left as f64)), ("y", Json::Num(r.top as f64)),
+                    ("w", n((r.right - r.left).max(0) as u64)), ("h", n((r.bottom - r.top).max(0) as u64)),
+                    ("foreground", Json::Bool(h == GetForegroundWindow())),
+                ]));
+            }
+        }
+        1
+    }
+    let mut v: Vec<Json> = Vec::new();
+    unsafe { SetProcessDpiAwarenessContext(-4); EnumWindows(cb, &mut v as *mut _ as isize); }
+    v
+}
+
+#[cfg(windows)]
+fn collect_tree(root: win::Hwnd, cap: usize) -> Vec<Json> {
+    use win::*;
+    struct Ctx { items: Vec<Json>, cap: usize }
+    unsafe extern "system" fn cb(h: Hwnd, l: isize) -> i32 {
+        let ctx = &mut *(l as *mut Ctx);
+        if ctx.items.len() >= ctx.cap { return 0; }
+        if IsWindowVisible(h) != 0 {
+            let r = rect(h);
+            let name = text(h, false);
+            let idx = ctx.items.len();
+            ctx.items.push(obj(vec![
+                ("ref", s(format!("@e{idx}"))), ("hwnd", n(h as usize as u64)),
+                ("role", s(text(h, true))), ("name", s(name)),
+                ("x", Json::Num(r.left as f64)), ("y", Json::Num(r.top as f64)),
+                ("w", n((r.right - r.left).max(0) as u64)), ("h", n((r.bottom - r.top).max(0) as u64)),
+            ]));
+        }
+        1
+    }
+    let mut ctx = Ctx { items: Vec::new(), cap };
+    unsafe { EnumChildWindows(root, cb, &mut ctx as *mut _ as isize); }
+    ctx.items
+}
+
+#[cfg(windows)]
+fn screenshot(max_w: u32) -> Result<Json, String> {
+    use win::*;
+    unsafe {
+        SetProcessDpiAwarenessContext(-4);
+        let (x, y) = (GetSystemMetrics(76), GetSystemMetrics(77));
+        let (sw, sh) = (GetSystemMetrics(78), GetSystemMetrics(79));
+        if sw <= 0 || sh <= 0 { return Err("no screen metrics".into()); }
+        let (dw, dh) = scaled_dims(sw as u32, sh as u32, max_w);
+        let screen = GetDC(std::ptr::null_mut());
+        let mem = CreateCompatibleDC(screen);
+        let bmp = CreateCompatibleBitmap(screen, dw as i32, dh as i32);
+        let old = SelectObject(mem, bmp);
+        let ok = StretchBlt(mem, 0, 0, dw as i32, dh as i32, screen, x, y, sw, sh, 0x00CC0020);
+        let mut pixels = vec![0u8; (dw * dh * 4) as usize];
+        let mut info = BitmapInfo::default();
+        info.header.size = 40; info.header.width = dw as i32; info.header.height = -(dh as i32);
+        info.header.planes = 1; info.header.bit_count = 32;
+        let got = if ok != 0 { GetDIBits(mem, bmp, 0, dh, pixels.as_mut_ptr() as *mut _, &mut info, 0) } else { 0 };
+        SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem); ReleaseDC(std::ptr::null_mut(), screen);
+        if got == 0 { return Err("capture failed".into()); }
+        let mut rgb = Vec::with_capacity((dw * dh * 3) as usize);
+        for px in pixels.chunks_exact(4) { rgb.extend_from_slice(&[px[2], px[1], px[0]]); }
+        let mut jpg: Vec<u8> = Vec::new();
+        let enc = jpeg_encoder::Encoder::new(&mut jpg, 72);
+        if enc.encode(&rgb, dw as u16, dh as u16, jpeg_encoder::ColorType::Rgb).is_err() { return Err("jpeg encode failed".into()); }
+        let bmp_bytes = jpg;
+        let b64 = base64(&bmp_bytes);
+        Ok(obj(vec![
+            ("mode", s("screenshot")), ("format", s("jpeg-base64")),
+            ("width", n(dw as u64)), ("height", n(dh as u64)),
+            ("origin_x", Json::Num(x as f64)), ("origin_y", Json::Num(y as f64)),
+            ("scale", Json::Num(dw as f64 / sw as f64)),
+            ("bytes", n(bmp_bytes.len() as u64)), ("est_tokens", n(est_tokens(b64.len()))),
+            ("image", s(b64)),
+        ]))
+    }
+}
+
+#[cfg(windows)]
+fn send_mouse(x: i32, y: i32, button: &str, double: bool) {
+    use win::*;
+    let (sw, sh) = unsafe { (GetSystemMetrics(78).max(1), GetSystemMetrics(79).max(1)) };
+    let (ox, oy) = unsafe { (GetSystemMetrics(76), GetSystemMetrics(77)) };
+    let ax = ((x - ox) as f64 * 65535.0 / sw as f64) as i32;
+    let ay = ((y - oy) as f64 * 65535.0 / sh as f64) as i32;
+    let (down, up) = if button == "right" { (0x0008, 0x0010) } else { (0x0002, 0x0004) };
+    let mk = |flags: u32| Input { kind: 0, u: InputUnion { mouse: MouseInput { dx: ax, dy: ay, flags: flags | 0x8000, ..Default::default() } } };
+    let mut inputs = vec![mk(0x0001), mk(down), mk(up)];
+    if double { inputs.push(mk(down)); inputs.push(mk(up)); }
+    unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<Input>() as i32); }
+}
+
+#[cfg(windows)]
+fn send_text(txt: &str) {
+    use win::*;
+    for unit in txt.encode_utf16() {
+        let inputs = [
+            Input { kind: 1, u: InputUnion { key: KeyInput { scan: unit, flags: 0x0004, ..Default::default() } } },
+            Input { kind: 1, u: InputUnion { key: KeyInput { scan: unit, flags: 0x0004 | 0x0002, ..Default::default() } } },
+        ];
+        unsafe { SendInput(2, inputs.as_ptr(), std::mem::size_of::<Input>() as i32); }
+    }
+}
+
+#[cfg(windows)]
+fn send_key(key: &str) -> bool {
+    use win::*;
+    let vk: u16 = match key.to_ascii_lowercase().as_str() {
+        "enter" | "return" => 0x0D, "tab" => 0x09, "escape" | "esc" => 0x1B,
+        "space" => 0x20, "backspace" => 0x08, "delete" => 0x2E,
+        "up" => 0x26, "down" => 0x28, "left" => 0x25, "right" => 0x27,
+        "home" => 0x24, "end" => 0x23, "pageup" => 0x21, "pagedown" => 0x22,
+        k if k.len() == 1 => k.as_bytes()[0].to_ascii_uppercase() as u16,
+        _ => return false,
+    };
+    let inputs = [
+        Input { kind: 1, u: InputUnion { key: KeyInput { vk, ..Default::default() } } },
+        Input { kind: 1, u: InputUnion { key: KeyInput { vk, flags: 0x0002, ..Default::default() } } },
+    ];
+    unsafe { SendInput(2, inputs.as_ptr(), std::mem::size_of::<Input>() as i32); }
+    true
+}
+
+fn eyes_windows() -> (u16, Json) {
+    #[cfg(windows)] { let w = collect_windows(); (200, obj(vec![("windows", Json::Arr(w))])) }
+    #[cfg(not(windows))] { eyes_unsupported() }
+}
+
+fn eyes_tree(req: &Request) -> (u16, Json) {
+    #[cfg(windows)] {
+        let hwnd = req.query.get("hwnd").and_then(|v| v.parse::<usize>().ok())
+            .map(|v| v as win::Hwnd)
+            .unwrap_or_else(|| unsafe { win::GetForegroundWindow() });
+        let items = collect_tree(hwnd, 400);
+        let named = items.iter().filter(|i| !i.get("name").and_then(|v| v.as_str()).unwrap_or("").is_empty()).count();
+        let payload = items.len();
+        (200, obj(vec![("mode", s("text")), ("count", n(payload as u64)), ("named", n(named as u64)), ("elements", Json::Arr(items))]))
+    }
+    #[cfg(not(windows))] { let _ = req; eyes_unsupported() }
+}
+
+fn eyes_observe(req: &Request) -> (u16, Json) {
+    #[cfg(windows)] {
+        let (status, tree) = eyes_tree(req);
+        if status != 200 { return (status, tree); }
+        let total = tree.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let named = tree.get("named").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        if observe_mode(total, named) == "text" { return (200, tree); }
+        let max_w = req.query.get("max_width").and_then(|v| v.parse().ok()).unwrap_or(1024);
+        match screenshot(max_w) {
+            Ok(mut shot) => {
+                if let Json::Obj(ref mut m) = shot { m.insert("fallback_reason".into(), s(format!("text tree too sparse: {total} elements, {named} named"))); }
+                (200, shot)
+            }
+            Err(e) => (500, error(e)),
+        }
+    }
+    #[cfg(not(windows))] { let _ = req; eyes_unsupported() }
+}
+
+fn eyes_screenshot(req: &Request) -> (u16, Json) {
+    #[cfg(windows)] {
+        let max_w = req.query.get("max_width").and_then(|v| v.parse().ok()).unwrap_or(1024);
+        match screenshot(max_w) { Ok(v) => (200, v), Err(e) => (500, error(e)) }
+    }
+    #[cfg(not(windows))] { let _ = req; eyes_unsupported() }
+}
+
+fn eyes_click(req: &Request) -> (u16, Json) {
+    #[cfg(windows)] {
+        let body = match body_json(req) { Ok(b) => b, Err(e) => return e };
+        let x = body.get("x").and_then(|v| v.as_u64()).unwrap_or(0) as i32;
+        let y = body.get("y").and_then(|v| v.as_u64()).unwrap_or(0) as i32;
+        let button = body.get("button").and_then(|v| v.as_str()).unwrap_or("left");
+        let double = matches!(body.get("double"), Some(Json::Bool(true)));
+        send_mouse(x, y, button, double);
+        (200, obj(vec![("ok", Json::Bool(true))]))
+    }
+    #[cfg(not(windows))] { let _ = req; eyes_unsupported() }
+}
+
+fn eyes_type(req: &Request) -> (u16, Json) {
+    #[cfg(windows)] {
+        let body = match body_json(req) { Ok(b) => b, Err(e) => return e };
+        let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("");
+        send_text(text);
+        (200, obj(vec![("ok", Json::Bool(true)), ("chars", n(text.chars().count() as u64))]))
+    }
+    #[cfg(not(windows))] { let _ = req; eyes_unsupported() }
+}
+
+fn eyes_key(req: &Request) -> (u16, Json) {
+    #[cfg(windows)] {
+        let body = match body_json(req) { Ok(b) => b, Err(e) => return e };
+        let key = body.get("key").and_then(|v| v.as_str()).unwrap_or("");
+        if send_key(key) { (200, obj(vec![("ok", Json::Bool(true))])) } else { (400, error(format!("unknown key: {key}"))) }
+    }
+    #[cfg(not(windows))] { let _ = req; eyes_unsupported() }
 }
