@@ -1,0 +1,5 @@
+/target
+*.log
+token.txt
+STOP
+agent-audit.log

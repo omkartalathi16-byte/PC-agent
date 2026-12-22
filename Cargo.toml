@@ -1,0 +1,14 @@
+[package]
+name = "pc-agent"
+version = "0.1.0"
+edition = "2021"
+description = "Token-authenticated remote agent for a personal test PC: shell, files, processes and system info over HTTP, designed to sit behind Tailscale."
+license = "Apache-2.0"
+
+# Zero external dependencies on purpose: one static binary, nothing to audit
+# in a supply chain, builds offline once the Rust toolchain is installed.
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
