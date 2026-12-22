@@ -1071,15 +1071,23 @@ mod tests {
     #[test]
     fn eyes_windows_live() {
         // Runs on GitHub's windows-latest VM via cargo test in CI.
+        let t0 = std::time::Instant::now();
         let (status, body) = eyes_windows();
+        println!("windows_ms={:.2}", t0.elapsed().as_secs_f64() * 1000.0);
         assert_eq!(status, 200);
         assert!(body.get("windows").is_some());
         let req = Request { method: "GET".into(), path: "/observe".into(), query: BTreeMap::new(), headers: BTreeMap::new(), body: String::new() };
+        let t0 = std::time::Instant::now();
         let (status, body) = eyes_observe(&req);
+        println!("observe_ms={:.2}", t0.elapsed().as_secs_f64() * 1000.0);
         assert_eq!(status, 200);
         let mode = body.get("mode").and_then(|v| v.as_str()).unwrap_or("");
         assert!(mode == "text" || mode == "screenshot", "mode={mode}");
         println!("observe mode={mode}");
+        let t0 = std::time::Instant::now();
+        let (status, shot) = eyes_screenshot(&req);
+        println!("screenshot_ms={:.2} bytes={}", t0.elapsed().as_secs_f64() * 1000.0, shot.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0));
+        assert_eq!(status, 200);
     }
 
 }
