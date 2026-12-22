@@ -14,6 +14,32 @@ jobs:
         run: cargo test --release
       - name: Build
         run: cargo build --release
+      - name: Smoke test agent on Windows
+        shell: pwsh
+        run: |
+          $env:AGENT_TOKEN = 'ci-smoke-test-token-0123456789abcdef'
+          $env:AGENT_BIND = '127.0.0.1:18765'
+          $proc = Start-Process -FilePath '.\target\release\pc-agent.exe' -ArgumentList 'serve' -PassThru -NoNewWindow
+          try {
+            Start-Sleep -Seconds 2
+            $headers = @{ Authorization = "Bearer $env:AGENT_TOKEN" }
+            $health = Invoke-RestMethod -Uri 'http://127.0.0.1:18765/health' -Headers $headers
+            Write-Host "health: $($health | ConvertTo-Json -Compress)"
+            if (-not $health.ok) { throw 'health check failed' }
+            $body = @{ command = 'hostname; whoami; $PSVersionTable.PSVersion.ToString()' } | ConvertTo-Json
+            $exec = Invoke-RestMethod -Uri 'http://127.0.0.1:18765/exec' -Method Post -Headers $headers -Body $body -ContentType 'application/json'
+            Write-Host "exec stdout:`n$($exec.stdout)"
+            if ($exec.exit_code -ne 0) { throw "exec failed with $($exec.exit_code): $($exec.stderr)" }
+            try {
+              Invoke-RestMethod -Uri 'http://127.0.0.1:18765/health' | Out-Null
+              throw 'unauthenticated request should have been rejected'
+            } catch {
+              if ($_.Exception.Response.StatusCode.value__ -ne 401) { throw }
+              Write-Host 'unauthenticated request correctly rejected with 401'
+            }
+          } finally {
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+          }
       - name: Upload pc-agent.exe
         uses: actions/upload-artifact@v4
         with:
