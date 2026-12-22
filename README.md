@@ -136,9 +136,12 @@ cargo build --release # target/release/pc-agent(.exe)
 ```
 
 The agent also runs on Linux (bash shell, `ps`, `kill`), which is how it is
-tested in CI and locally before Windows deployment. The GitHub Actions
-workflow builds and tests on `windows-latest` and uploads `pc-agent.exe` as
-an artifact on every push to `main`.
+tested locally before Windows deployment. A GitHub Actions workflow that
+builds and tests on `windows-latest` and uploads `pc-agent.exe` as an
+artifact is included at `docs/ci/build-windows.yml`; move it to
+`.github/workflows/build-windows.yml` to enable it (creating workflow files
+needs a GitHub permission the automation app used for the initial upload
+does not hold).
 
 ## Honest limitations
 

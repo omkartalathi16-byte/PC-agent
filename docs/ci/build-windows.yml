@@ -1,0 +1,22 @@
+name: build-windows
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test
+        run: cargo test --release
+      - name: Build
+        run: cargo build --release
+      - name: Upload pc-agent.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: pc-agent-windows-x64
+          path: target/release/pc-agent.exe
+          if-no-files-found: error
