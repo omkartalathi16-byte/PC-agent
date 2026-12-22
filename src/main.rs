@@ -1071,23 +1071,37 @@ mod tests {
     #[test]
     fn eyes_windows_live() {
         // Runs on GitHub's windows-latest VM via cargo test in CI.
+        // cargo test captures println! for passing tests, so timings are
+        // also written to the Actions step summary (visible on the run
+        // page) and to eyes-timing.txt; println! alone would be hidden.
         let t0 = std::time::Instant::now();
         let (status, body) = eyes_windows();
-        println!("windows_ms={:.2}", t0.elapsed().as_secs_f64() * 1000.0);
+        let windows_ms = t0.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(status, 200);
         assert!(body.get("windows").is_some());
         let req = Request { method: "GET".into(), path: "/observe".into(), query: BTreeMap::new(), headers: BTreeMap::new(), body: String::new() };
         let t0 = std::time::Instant::now();
         let (status, body) = eyes_observe(&req);
-        println!("observe_ms={:.2}", t0.elapsed().as_secs_f64() * 1000.0);
+        let observe_ms = t0.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(status, 200);
-        let mode = body.get("mode").and_then(|v| v.as_str()).unwrap_or("");
+        let mode = body.get("mode").and_then(|v| v.as_str()).unwrap_or("").to_string();
         assert!(mode == "text" || mode == "screenshot", "mode={mode}");
-        println!("observe mode={mode}");
         let t0 = std::time::Instant::now();
         let (status, shot) = eyes_screenshot(&req);
-        println!("screenshot_ms={:.2} bytes={}", t0.elapsed().as_secs_f64() * 1000.0, shot.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0));
+        let screenshot_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let shot_bytes = shot.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
         assert_eq!(status, 200);
+        let report = format!(
+            "windows_ms={windows_ms:.2}\nobserve_ms={observe_ms:.2} mode={mode}\nscreenshot_ms={screenshot_ms:.2} bytes={shot_bytes}\n"
+        );
+        println!("{report}");
+        let _ = std::fs::write("eyes-timing.txt", &report);
+        if let Ok(summary) = std::env::var("GITHUB_STEP_SUMMARY") {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(summary) {
+                let _ = writeln!(f, "### pc-agent eyes timing (Windows VM)\n\n```\n{report}```");
+            }
+        }
     }
 
 }
@@ -1347,36 +1361,48 @@ fn send_key(key: &str) -> bool {
     true
 }
 
+/// Stamp a response with how long producing it took, so eye speed is
+/// measurable on any machine (laptop included) from the API itself.
+fn with_elapsed(mut body: Json, t0: std::time::Instant) -> Json {
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    if let Json::Obj(ref mut m) = body {
+        m.insert("elapsed_ms".into(), Json::Num((ms * 100.0).round() / 100.0));
+    }
+    body
+}
+
 fn eyes_windows() -> (u16, Json) {
-    #[cfg(windows)] { let w = collect_windows(); (200, obj(vec![("windows", Json::Arr(w))])) }
+    #[cfg(windows)] { let t0 = std::time::Instant::now(); let w = collect_windows(); (200, with_elapsed(obj(vec![("windows", Json::Arr(w))]), t0)) }
     #[cfg(not(windows))] { eyes_unsupported() }
 }
 
 fn eyes_tree(req: &Request) -> (u16, Json) {
     #[cfg(windows)] {
+        let t0 = std::time::Instant::now();
         let hwnd = req.query.get("hwnd").and_then(|v| v.parse::<usize>().ok())
             .map(|v| v as win::Hwnd)
             .unwrap_or_else(|| unsafe { win::GetForegroundWindow() });
         let items = collect_tree(hwnd, 400);
         let named = items.iter().filter(|i| !i.get("name").and_then(|v| v.as_str()).unwrap_or("").is_empty()).count();
         let payload = items.len();
-        (200, obj(vec![("mode", s("text")), ("count", n(payload as u64)), ("named", n(named as u64)), ("elements", Json::Arr(items))]))
+        (200, with_elapsed(obj(vec![("mode", s("text")), ("count", n(payload as u64)), ("named", n(named as u64)), ("elements", Json::Arr(items))]), t0))
     }
     #[cfg(not(windows))] { let _ = req; eyes_unsupported() }
 }
 
 fn eyes_observe(req: &Request) -> (u16, Json) {
     #[cfg(windows)] {
+        let t0 = std::time::Instant::now();
         let (status, tree) = eyes_tree(req);
         if status != 200 { return (status, tree); }
         let total = tree.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         let named = tree.get("named").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-        if observe_mode(total, named) == "text" { return (200, tree); }
+        if observe_mode(total, named) == "text" { return (200, with_elapsed(tree, t0)); }
         let max_w = req.query.get("max_width").and_then(|v| v.parse().ok()).unwrap_or(1024);
         match screenshot(max_w) {
             Ok(mut shot) => {
                 if let Json::Obj(ref mut m) = shot { m.insert("fallback_reason".into(), s(format!("text tree too sparse: {total} elements, {named} named"))); }
-                (200, shot)
+                (200, with_elapsed(shot, t0))
             }
             Err(e) => (500, error(e)),
         }
@@ -1386,8 +1412,9 @@ fn eyes_observe(req: &Request) -> (u16, Json) {
 
 fn eyes_screenshot(req: &Request) -> (u16, Json) {
     #[cfg(windows)] {
+        let t0 = std::time::Instant::now();
         let max_w = req.query.get("max_width").and_then(|v| v.parse().ok()).unwrap_or(1024);
-        match screenshot(max_w) { Ok(v) => (200, v), Err(e) => (500, error(e)) }
+        match screenshot(max_w) { Ok(v) => (200, with_elapsed(v, t0)), Err(e) => (500, error(e)) }
     }
     #[cfg(not(windows))] { let _ = req; eyes_unsupported() }
 }
