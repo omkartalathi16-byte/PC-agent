@@ -1067,6 +1067,21 @@ mod tests {
         assert!(est_tokens(4000) > est_tokens(400));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn eyes_windows_live() {
+        // Runs on GitHub's windows-latest VM via cargo test in CI.
+        let (status, body) = eyes_windows();
+        assert_eq!(status, 200);
+        assert!(body.get("windows").is_some());
+        let req = Request { method: "GET".into(), path: "/observe".into(), query: BTreeMap::new(), headers: BTreeMap::new(), body: String::new() };
+        let (status, body) = eyes_observe(&req);
+        assert_eq!(status, 200);
+        let mode = body.get("mode").and_then(|v| v.as_str()).unwrap_or("");
+        assert!(mode == "text" || mode == "screenshot", "mode={mode}");
+        println!("observe mode={mode}");
+    }
+
 }
 
 // ---------------------------------------------------------------------------
