@@ -167,15 +167,6 @@ does not hold).
 - Screenshot + input injection endpoints for the GUI gap.
 - Signed releases instead of CI artifacts.
 
-## License
-
-Copyright 2026 Omkar Talathi.
-
-Licensed under the Apache License, Version 2.0. You may use, modify and
-distribute this software, including commercially, provided you keep the
-copyright and attribution notices intact, mark any changes you make, and
-include the license text. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
-
 ## Eyes: text first, screenshot last
 
 Screenshots burn vision tokens on every step. pc-agent observes the GUI as
@@ -214,7 +205,13 @@ of compiling on a low-spec PC. Updates must use a detached scheduled-task
 updater (stop -> copy -> start): an updater run through the agent itself
 dies when it stops the agent.
 
+
 ## License
 
-Apache License 2.0. Copyright 2026 Omkar Talathi. Attribution and NOTICE
-must be preserved; see `LICENSE` and `NOTICE`.
+Copyright 2026 Omkar Talathi.
+
+Licensed under the Apache License, Version 2.0. You may use, modify and
+distribute this software, including commercially, provided you keep the
+copyright and attribution notices intact, mark any changes you make, and
+include the license text. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
