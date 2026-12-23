@@ -15,3 +15,6 @@ codegen-units = 1
 
 [dependencies]
 jpeg-encoder = "0.6"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = ["Win32_UI_Accessibility", "Win32_System_Com", "Win32_Foundation"] }

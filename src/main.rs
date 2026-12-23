@@ -696,6 +696,7 @@ fn handle(config: &Config, req: &Request) -> (u16, Json) {
         ("POST", "/process/kill") => process_kill(req),
         ("GET", "/windows") => eyes_windows(),
         ("GET", "/ui-tree") => eyes_tree(req),
+        ("GET", "/uia-tree") => eyes_uia_tree(req),
         ("GET", "/observe") => eyes_observe(req),
         ("GET", "/screenshot") => eyes_screenshot(req),
         ("POST", "/click") => eyes_click(req),
@@ -1447,6 +1448,78 @@ fn eyes_key(req: &Request) -> (u16, Json) {
         let body = match body_json(req) { Ok(b) => b, Err(e) => return e };
         let key = body.get("key").and_then(|v| v.as_str()).unwrap_or("");
         if send_key(key) { (200, obj(vec![("ok", Json::Bool(true))])) } else { (400, error(format!("unknown key: {key}"))) }
+    }
+    #[cfg(not(windows))] { let _ = req; eyes_unsupported() }
+}
+
+#[cfg(windows)]
+fn collect_uia_tree(root: win::Hwnd, cap: usize) -> Result<Vec<Json>, String> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation, TreeScope_Descendants};
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let automation: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+            .map_err(|e| format!("UIAutomation create failed: {e}"))?;
+        let element = automation.ElementFromHandle(HWND(root as _))
+            .map_err(|e| format!("ElementFromHandle failed: {e}"))?;
+        let condition = automation.CreateTrueCondition()
+            .map_err(|e| format!("CreateTrueCondition failed: {e}"))?;
+        let all = element.FindAll(TreeScope_Descendants, &condition)
+            .map_err(|e| format!("FindAll failed: {e}"))?;
+        let len = all.Length().unwrap_or(0);
+        let mut items = Vec::new();
+        for i in 0..len {
+            if items.len() >= cap { break; }
+            let Ok(el) = all.GetElement(i) else { continue };
+            let name = el.CurrentName().map(|v| v.to_string()).unwrap_or_default();
+            let control = el.CurrentControlType().map(|v| v.0).unwrap_or(0);
+            if name.is_empty() && control == 50033 { continue; } // unnamed Pane noise
+            let rect = el.CurrentBoundingRectangle().unwrap_or_default();
+            let is_password = el.CurrentIsPassword().map(|v| v.as_bool()).unwrap_or(false);
+            let idx = items.len();
+            items.push(obj(vec![
+                ("ref", s(format!("@e{idx}"))),
+                ("role", s(control_type_name(control))),
+                ("name", s(if is_password { "[password]".to_string() } else { name })),
+                ("x", Json::Num(rect.left as f64)), ("y", Json::Num(rect.top as f64)),
+                ("w", n((rect.right - rect.left).max(0) as u64)),
+                ("h", n((rect.bottom - rect.top).max(0) as u64)),
+            ]));
+        }
+        Ok(items)
+    }
+}
+
+fn control_type_name(id: i32) -> &'static str {
+    match id {
+        50000 => "Button", 50001 => "Calendar", 50002 => "CheckBox", 50003 => "ComboBox",
+        50004 => "Edit", 50005 => "Hyperlink", 50006 => "Image", 50007 => "ListItem",
+        50008 => "List", 50009 => "Menu", 50010 => "MenuBar", 50011 => "MenuItem",
+        50012 => "ProgressBar", 50013 => "RadioButton", 50014 => "ScrollBar",
+        50015 => "Slider", 50016 => "Spinner", 50017 => "StatusBar", 50018 => "Tab",
+        50019 => "TabItem", 50020 => "Text", 50021 => "ToolBar", 50022 => "ToolTip",
+        50023 => "Tree", 50024 => "TreeItem", 50025 => "Custom", 50026 => "Group",
+        50027 => "Thumb", 50028 => "DataGrid", 50029 => "DataItem", 50030 => "Document",
+        50031 => "SplitButton", 50032 => "Window", 50033 => "Pane", 50034 => "Header",
+        50035 => "HeaderItem", 50036 => "Table", 50037 => "TitleBar", 50038 => "Separator",
+        _ => "Unknown",
+    }
+}
+
+fn eyes_uia_tree(req: &Request) -> (u16, Json) {
+    #[cfg(windows)] {
+        let hwnd = req.query.get("hwnd").and_then(|v| v.parse::<usize>().ok())
+            .map(|v| v as win::Hwnd)
+            .unwrap_or_else(|| unsafe { win::GetForegroundWindow() });
+        match collect_uia_tree(hwnd, 400) {
+            Ok(items) => {
+                let named = items.iter().filter(|i| !i.get("name").and_then(|v| v.as_str()).unwrap_or("").is_empty()).count();
+                let count = items.len();
+                (200, obj(vec![("mode", s("uia")), ("count", n(count as u64)), ("named", n(named as u64)), ("elements", Json::Arr(items))]))
+            }
+            Err(e) => (500, error(e)),
+        }
     }
     #[cfg(not(windows))] { let _ = req; eyes_unsupported() }
 }
