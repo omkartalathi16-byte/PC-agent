@@ -1,7 +1,7 @@
 # pc-agent
 
 A small Rust agent that gives me full, scriptable control of my own test
-Windows PC — shell, files, processes, system info — over a token-authenticated
+Windows PC — shell, files, processes, system info, and text-first GUI observation — over a token-authenticated
 HTTP API, reachable only inside my Tailscale network.
 
 Built because GUI automation with an approval card on every click is the wrong
@@ -25,6 +25,9 @@ bearer token) replaces hundreds of per-action approvals.
         +-- /fs/*               list, read, write, mkdir, delete, move
         +-- /processes, /process/kill
         +-- GET /health, /system
+        +-- GET /windows, /ui-tree, /uia-tree, /observe   text-first eyes
+        +-- GET /screenshot   JPEG fallback, only when text cannot verify
+        +-- POST /click, /type, /key   SendInput injection
         +-- agent-audit.log     every call, append-only
         +-- STOP file           kill switch: agent refuses all work
 ```
@@ -54,8 +57,10 @@ other's failure modes.
 - **Kill switch**: create `C:\ProgramData\PcAgent\STOP`, stop the `PcAgent`
   scheduled task, run `scripts/uninstall.ps1`, or remove the client device
   from the tailnet. Any one of these ends access immediately.
-- **Supply chain**: zero external crates. The binary is std-only Rust, so
-  there is nothing to audit beyond this repo and the toolchain.
+- **Supply chain**: two external crates — `jpeg-encoder` for the screenshot
+  fallback and Microsoft's official `windows` crate for UI Automation.
+  Everything else is std-only Rust. The Windows build static-links the CRT
+  (`.cargo/config.toml`), so the exe needs no VCRUNTIME install.
 
 ## Install (Windows)
 
@@ -171,18 +176,45 @@ distribute this software, including commercially, provided you keep the
 copyright and attribution notices intact, mark any changes you make, and
 include the license text. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
-## Eyes (test branch)
+## Eyes: text first, screenshot last
 
-Text-first GUI observation so an AI assistant does not burn vision tokens on
-screenshots every step:
+Screenshots burn vision tokens on every step. pc-agent observes the GUI as
+text first and only falls back to pixels when text cannot verify the state:
 
-- `GET /windows` — visible windows with title, class, pid, rect, foreground.
-- `GET /ui-tree?hwnd=` — compact child-control tree (`@eN` refs, role, name, rect).
-- `GET /observe` — tries the text tree first; only if it is too sparse to
-  verify does it fall back to a downscaled JPEG screenshot, with
-  `fallback_reason`, scale and origin metadata.
-- `GET /screenshot?max_width=1024` — explicit screenshot fallback.
-- `POST /click`, `POST /type`, `POST /key` — SendInput injection.
+| Route | Tool | Use when |
+|---|---|---|
+| `GET /windows` | Win32 window list | what is open / focused |
+| `GET /ui-tree?hwnd=` | Win32 child controls | classic apps (Notepad, Explorer, installers) |
+| `GET /uia-tree?hwnd=` | UI Automation tree | Chrome and modern/custom apps |
+| `GET /observe` | router: Win32 -> UIA -> screenshot | default observation, picks by task |
+| `GET /screenshot?max_width=1024` | downscaled JPEG | canvas, video, visual verification |
+| `POST /click` `/type` `/key` | SendInput | act on what the text tree found |
 
-Phase 2: full UI Automation tree/invoke for custom-rendered apps, then a
-Chrome DevTools proxy for web tasks. Screenshots stay the last resort.
+Elements come back as compact refs: `@e12 Button "Send" [820,640]`, capped
+at 400 per window, password fields redacted. `/observe` returns
+`mode: text | uia | screenshot` plus `fallback_reason` when it had to use
+pixels, and every eyes endpoint reports `elapsed_ms`.
+
+Measured on a low-spec Windows 10 laptop (2026-12-23):
+
+- `/windows` 0.58 ms, `/observe` text mode 0.13 ms
+- `/uia-tree` on Chrome: 320 elements, 238 named, ~460 ms first call
+  (CacheRequest optimisation planned)
+- `/screenshot` fallback 65.8 ms, 56.7 KB JPEG at 1024 px
+- Agent idle RAM ~5 MB, exe ~647 KB
+
+Verified live: Notepad text extracted with no screenshot, Chrome page
+controls read through UI Automation, YouTube playback started and confirmed.
+
+## Build
+
+GitHub Actions (`build-windows`) builds and smoke-tests on a Windows runner
+and uploads `pc-agent.exe` as an artifact — install that artifact instead
+of compiling on a low-spec PC. Updates must use a detached scheduled-task
+updater (stop -> copy -> start): an updater run through the agent itself
+dies when it stops the agent.
+
+## License
+
+Apache License 2.0. Copyright 2026 Omkar Talathi. Attribution and NOTICE
+must be preserved; see `LICENSE` and `NOTICE`.
