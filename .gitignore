@@ -3,3 +3,8 @@
 token.txt
 STOP
 agent-audit.log
+/dist
+voice.log
+voice.old.log
+voice.json
+DEBUG

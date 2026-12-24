@@ -1,52 +1,75 @@
-# Install pc-agent on this Windows PC. Run in an ADMIN PowerShell.
+# Install or update pc-agent (and pc-voice) on this Windows PC.
+# Run in an ADMIN PowerShell.
 #
 # What it does:
-#   1. Finds pc-agent.exe next to this script / repo root / target\release,
-#      or builds it with cargo if none exists.
-#   2. Installs to C:\ProgramData\PcAgent with a generated 32-byte token.
-#   3. Registers a scheduled task that starts the agent at logon with
-#      highest privileges for the current user.
-#   4. Publishes it inside the tailnet only: tailscale serve --bg 8765
+#   1. Finds the programs in dist\, next to this script or in the repo root,
+#      or builds them with scripts\build.ps1.
+#   2. Installs to C:\ProgramData\PcAgent with a generated 32-byte token that
+#      only admins, SYSTEM and you can read.
+#   3. Starts the agent at every logon with highest privileges (full control).
+#   4. Starts pc-voice at every logon, also with highest privileges: otherwise
+#      Windows hides the shortcut key from it while an admin window is in front.
+#      The microphone stays off until you press the key (Ctrl+Alt+M).
+#   5. Publishes the agent inside the tailnet only: tailscale serve --bg 8765
 #      (HTTPS on this machine's MagicDNS name, never the public internet).
-#   5. Health-checks the local endpoint without printing the token.
+#   6. Health-checks the agent without printing the token.
 #
-# Undo with scripts\uninstall.ps1.
+# Safe to run again to update. Undo with scripts\uninstall.ps1.
 
 param(
     [string]$InstallDir = 'C:\ProgramData\PcAgent',
     [int]$Port = 8765,
+    [switch]$SkipVoice,
+    [switch]$DebugLog,
     [switch]$SkipTailscaleServe
 )
 
 $ErrorActionPreference = 'Stop'
 
-$isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()
-    ).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+$me = [Security.Principal.WindowsIdentity]::GetCurrent()
+$isAdmin = ([Security.Principal.WindowsPrincipal] $me).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) { throw 'Run this script in an admin PowerShell.' }
 
-# --- 1. Locate or build the binary -------------------------------------------
-$repoRoot = Split-Path $PSScriptRoot -Parent
-$candidates = @(
-    (Join-Path $PSScriptRoot 'pc-agent.exe'),
-    (Join-Path $repoRoot 'pc-agent.exe'),
-    (Join-Path $repoRoot 'target\release\pc-agent.exe')
-)
-$exe = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-if (-not $exe) {
-    if (Get-Command cargo -ErrorAction SilentlyContinue) {
-        Write-Host 'No pc-agent.exe found; building with cargo...'
-        Push-Location $repoRoot
-        try { cargo build --release } finally { Pop-Location }
-        $exe = Join-Path $repoRoot 'target\release\pc-agent.exe'
-    } else {
-        throw 'pc-agent.exe not found and cargo is not installed. Download the build artifact from GitHub Actions, place pc-agent.exe next to this script, and re-run.'
-    }
+# --- 1. Find or build the programs --------------------------------------------
+$root = Split-Path $PSScriptRoot -Parent
+$places = @((Join-Path $root 'dist'), $PSScriptRoot, $root)
+function Find-File([string]$name) {
+    $places | ForEach-Object { Join-Path $_ $name } | Where-Object { Test-Path $_ } | Select-Object -First 1
 }
-Write-Host "Using binary: $exe"
+$wanted = @('pc-agent.exe')
+if (-not $SkipVoice) { $wanted += 'pc-voice.exe' }
+if ($wanted | Where-Object { -not (Find-File $_) }) {
+    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+        throw "Not found: $($wanted -join ', '). Download them from GitHub Actions into $root\dist and run this again."
+    }
+    Write-Host 'Programs not found; building them...'
+    & "$PSScriptRoot\build.ps1" -SkipVoice:$SkipVoice
+}
 
-# --- 2. Install files + token -------------------------------------------------
+# --- 2. Stop what is running, then copy ---------------------------------------
+foreach ($task in 'PcAgent', 'PcVoice') {
+    Stop-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
+    Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue
+}
+# A running exe cannot be replaced.
+Get-Process pc-agent, pc-voice -ErrorAction SilentlyContinue |
+    Where-Object { $_.Path -like "$InstallDir\*" } |
+    ForEach-Object { Stop-Process -Id $_.Id -Force; $_.WaitForExit(5000) | Out-Null }
+
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-Copy-Item $exe (Join-Path $InstallDir 'pc-agent.exe') -Force
+foreach ($name in $wanted) {
+    $from = Find-File $name
+    Copy-Item $from (Join-Path $InstallDir $name) -Force
+    Write-Host "Installed $name from $from"
+}
+if (-not $SkipVoice) {
+    $model = Join-Path $InstallDir 'voice-model'
+    $local = Find-File 'voice-model'
+    if ($local) { Copy-Item $local $InstallDir -Recurse -Force }
+    & "$PSScriptRoot\get-voice-model.ps1" -Dest $model   # checks the files, downloads what is missing
+}
+# Left over from versions before 0.2.
+Remove-Item (Join-Path $InstallDir 'run-agent.cmd') -ErrorAction SilentlyContinue
 
 $tokenFile = Join-Path $InstallDir 'token.txt'
 if (-not (Test-Path $tokenFile)) {
@@ -58,58 +81,70 @@ if (-not (Test-Path $tokenFile)) {
 } else {
     Write-Host 'Keeping the existing agent token.'
 }
-# Token and install dir: admins + SYSTEM + current user only.
-icacls $InstallDir /inheritance:r /grant 'Administrators:F' /grant 'SYSTEM:F' /grant "$env:USERNAME:F" | Out-Null
-icacls $tokenFile /inheritance:r /grant 'Administrators:F' /grant 'SYSTEM:F' /grant "$env:USERNAME:R" | Out-Null
 
-# Wrapper so the scheduled task carries the environment.
-$wrapper = Join-Path $InstallDir 'run-agent.cmd'
-@"
-@echo off
-set AGENT_TOKEN_FILE=$tokenFile
-set AGENT_BIND=127.0.0.1:$Port
-set AGENT_AUDIT_LOG=$InstallDir\agent-audit.log
-set AGENT_STOP_FILE=$InstallDir\STOP
-"$InstallDir\pc-agent.exe" serve >> "$InstallDir\agent.log" 2>&1
-"@ | Set-Content -Path $wrapper -Encoding ascii
+# Everything in the folder: admins, SYSTEM and you only. SIDs, because group
+# names are different on Windows in other languages.
+icacls $InstallDir /inheritance:r /grant '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' "*$($me.User.Value):(OI)(CI)F" | Out-Null
+if ($LASTEXITCODE) { throw "Could not protect $InstallDir." }
+icacls "$InstallDir\*" /reset /T /Q | Out-Null
+if ($LASTEXITCODE) { throw "Could not protect the files in $InstallDir." }
 
-# --- 3. Scheduled task at logon, highest privileges ---------------------------
-$taskName = 'PcAgent'
-Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
-$action = New-ScheduledTaskAction -Execute $wrapper
-$trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
-$principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -RunLevel Highest -LogonType Interactive
+# The detailed logs, for finding problems. Delete the file to turn them off.
+if ($DebugLog) { Set-Content (Join-Path $InstallDir 'DEBUG') '' }
+
+if (-not $SkipVoice -and $Port -ne 8765) {
+    $file = Join-Path $InstallDir 'voice.json'
+    $json = if (Test-Path $file) { Get-Content $file -Raw | ConvertFrom-Json } else { New-Object psobject }
+    $json | Add-Member -NotePropertyName agent -NotePropertyValue "127.0.0.1:$Port" -Force
+    $json | ConvertTo-Json | Set-Content $file -Encoding utf8
+}
+
+# --- 3 and 4. Start at logon --------------------------------------------------
+# Without the battery settings, Windows would not start the programs on a
+# laptop running on battery, and would stop them when it is unplugged.
 $settings = New-ScheduledTaskSettingsSet -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) `
-    -ExecutionTimeLimit (New-TimeSpan -Seconds 0)
-Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger `
-    -Principal $principal -Settings $settings | Out-Null
-Start-ScheduledTask -TaskName $taskName
-Write-Host "Scheduled task '$taskName' registered and started."
+    -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+$trigger = New-ScheduledTaskTrigger -AtLogOn -User $me.Name
+function Start-AtLogon([string]$task, [string]$exe, [string]$arguments, [string]$level) {
+    $action = New-ScheduledTaskAction -Execute (Join-Path $InstallDir $exe) -Argument $arguments
+    $principal = New-ScheduledTaskPrincipal -UserId $me.Name -RunLevel $level -LogonType Interactive
+    Register-ScheduledTask -TaskName $task -Action $action -Trigger $trigger -Principal $principal -Settings $settings | Out-Null
+    Start-ScheduledTask -TaskName $task
+    Write-Host "Scheduled task '$task' registered and started."
+}
+Start-AtLogon 'PcAgent' 'pc-agent.exe' "serve --dir `"$InstallDir`" --port $Port --background" 'Highest'
+if (-not $SkipVoice) { Start-AtLogon 'PcVoice' 'pc-voice.exe' "--dir `"$InstallDir`"" 'Highest' }
 
-# --- 4. Publish inside the tailnet only ---------------------------------------
+# --- 5. Publish inside the tailnet only ---------------------------------------
 if (-not $SkipTailscaleServe) {
     if (Get-Command tailscale -ErrorAction SilentlyContinue) {
         tailscale serve --bg $Port
         $status = tailscale status --json | ConvertFrom-Json
-        $dns = $status.Self.DNSName.TrimEnd('.')
-        Write-Host "Tailnet URL: https://$dns/"
+        Write-Host "Tailnet URL: https://$($status.Self.DNSName.TrimEnd('.'))/"
     } else {
-        Write-Warning 'Tailscale CLI not found. Install Tailscale, sign in, then run: tailscale serve --bg 8765'
+        Write-Warning "Tailscale not found. Install it, sign in, then run: tailscale serve --bg $Port"
     }
 }
 
-# --- 5. Health check (token never printed) ------------------------------------
-Start-Sleep -Seconds 2
-$token = (Get-Content $tokenFile -Raw).Trim()
-try {
-    $health = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/health" `
-        -Headers @{ Authorization = "Bearer $token" } -TimeoutSec 5
-    Write-Host "Health OK: version $($health.version) on $($health.hostname)"
-} catch {
-    Write-Warning "Health check failed: $_  (see $InstallDir\agent.log)"
+# --- 6. Health check (token never printed) ------------------------------------
+$headers = @{ Authorization = "Bearer $((Get-Content $tokenFile -Raw).Trim())" }
+$health = $null
+foreach ($try in 1..20) {
+    try { $health = Invoke-RestMethod "http://127.0.0.1:$Port/health" -Headers $headers -TimeoutSec 5; break }
+    catch { Start-Sleep -Milliseconds 500 }
+}
+if ($health) {
+    $system = Invoke-RestMethod "http://127.0.0.1:$Port/system" -Headers $headers -TimeoutSec 10
+    Write-Host "Health OK: version $($health.version) on $($health.hostname), admin rights: $($system.admin)"
+} else {
+    Write-Warning "The agent does not answer. Look at $InstallDir\agent-audit.log and agent-error.txt."
 }
 
 Write-Host ''
 Write-Host 'Done. Token file (keep private, never commit or paste in chat):'
 Write-Host "  $tokenFile"
-Write-Host 'Kill switch: create C:\ProgramData\PcAgent\STOP, or stop the PcAgent task.'
+if (Test-Path (Join-Path $InstallDir 'DEBUG')) { Write-Host "Detailed logs are ON: $InstallDir\agent-debug.log and voice.log" }
+Write-Host "Kill switch: create $InstallDir\STOP, or stop the PcAgent task."
+if (-not $SkipVoice) {
+    Write-Host "Voice: press Ctrl+Alt+M and say `"Muse, ...`". Settings: $InstallDir\voice.json"
+}

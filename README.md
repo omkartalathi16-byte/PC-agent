@@ -1,217 +1,308 @@
 # pc-agent
 
-A small Rust agent that gives me full, scriptable control of my own test
-Windows PC — shell, files, processes, system info, and text-first GUI observation — over a token-authenticated
-HTTP API, reachable only inside my Tailscale network.
+Lets an AI assistant work on a Windows PC: run PowerShell, manage files, and
+see and use any app, including browsers and Electron apps that are minimized or
+behind other windows. A second small program, **pc-voice**, adds a shortcut key
+and spoken commands.
 
-Built because GUI automation with an approval card on every click is the wrong
-tool for system work. One standing, revocable grant (tailnet membership + a
-bearer token) replaces hundreds of per-action approvals.
-
-## Architecture
+Everything is Rust. The agent is one 1 MB exe with two dependencies.
 
 ```
-  client (my automation / AI assistant)
-        |
-        |  HTTPS, bearer token, inside the tailnet only
-        v
-  Tailscale Serve  (https://<pc>.tailXXXX.ts.net, publicly trusted cert)
-        |
-        |  plain HTTP on loopback
-        v
-  pc-agent.exe  127.0.0.1:8765   (scheduled task, highest privileges)
-        |
-        +-- POST /exec          PowerShell / cmd, timeouts, capped output
-        +-- /fs/*               list, read, write, mkdir, delete, move
-        +-- /processes, /process/kill
-        +-- GET /health, /system
-        +-- GET /windows, /ui-tree, /uia-tree, /observe   text-first eyes
-        +-- GET /screenshot   JPEG fallback, only when text cannot verify
-        +-- POST /click, /type, /key   SendInput injection
-        +-- agent-audit.log     every call, append-only
-        +-- STOP file           kill switch: agent refuses all work
+ AI assistant ── HTTPS + token, inside the tailnet ──> Tailscale Serve
+                                                            │
+ pc-voice ── types your spoken commands ──┐                 │ 127.0.0.1:8765
+ (Ctrl+Alt+M)     into the chat app       ▼                 ▼
+                                    pc-agent.exe  (highest privileges)
+                                      /exec        PowerShell, cmd
+                                      /see /do     read and use apps
+                                      /mcp         the same as MCP tools
+                                      /fs/*        files
 ```
 
-A second, independent layer is included for redundancy: key-only OpenSSH
-Server reachable only from Tailscale addresses (`scripts/setup-ssh.ps1`).
-Either layer alone gives full system access; together they cover each
-other's failure modes.
+## Install
 
-## Security model
+You need an admin PowerShell and, for access from outside this PC,
+[Tailscale](https://tailscale.com) signed in.
 
-- **Network**: the agent binds `127.0.0.1` only. The only way in is
-  Tailscale Serve, so the port is never on the public internet and there is
-  no router port-forwarding. Tailscale ACLs can restrict which tailnet
-  devices may reach this PC.
-- **Auth**: every endpoint requires `Authorization: Bearer <token>`, compared
-  in constant time. The token is 32 random bytes generated at install time,
-  stored in `C:\ProgramData\PcAgent\token.txt` with an ACL for admins,
-  SYSTEM and my user only. It is never logged, committed, or pasted in chat.
-- **Privilege**: `/exec` is deliberately full shell access for the token
-  holder, at the privilege level the agent runs with (scheduled task,
-  highest privileges). Treat the token like a house key. This belongs on a
-  test PC that is not signed in to personal mail, banking or primary
-  accounts.
-- **Audit**: every request and every executed command is appended to
-  `agent-audit.log` with a timestamp.
-- **Kill switch**: create `C:\ProgramData\PcAgent\STOP`, stop the `PcAgent`
-  scheduled task, run `scripts/uninstall.ps1`, or remove the client device
-  from the tailnet. Any one of these ends access immediately.
-- **Supply chain**: two external crates — `jpeg-encoder` for the screenshot
-  fallback and Microsoft's official `windows` crate for UI Automation.
-  Everything else is std-only Rust. The Windows build static-links the CRT
-  (`.cargo/config.toml`), so the exe needs no VCRUNTIME install.
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build.ps1     # or put the released files in dist\
+powershell -ExecutionPolicy Bypass -File scripts\install.ps1
+```
 
-## Install (Windows)
+The installer copies the programs to `C:\ProgramData\PcAgent`, creates the
+token, starts both programs at every logon and prints the tailnet address. Run
+it again to update. Options: `-SkipVoice`, `-SkipTailscaleServe`, `-Port`.
+Remove everything with `scripts\uninstall.ps1`.
 
-1. Install Tailscale on the PC, sign in, confirm it appears in the tailnet.
-2. Get `pc-agent.exe`: download the `pc-agent-windows-x64` artifact from
-   this repo's GitHub Actions, or build locally with `cargo build --release`.
-3. Put `pc-agent.exe` next to `scripts/install.ps1` (or in the repo root).
-4. In an **admin** PowerShell:
+`build.ps1` works with the GNU or the Microsoft Rust toolchain.
 
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File scripts\install.ps1
-   ```
+Step by step, and how to connect other AIs: [docs/AGENT_SETUP.md](docs/AGENT_SETUP.md).
 
-5. The script installs to `C:\ProgramData\PcAgent`, generates the token,
-   registers the logon task, runs `tailscale serve --bg 8765`, prints the
-   tailnet HTTPS URL, and health-checks the agent.
-6. Optional second layer, also admin PowerShell:
+## Tell the AI how to use it
 
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File scripts\setup-ssh.ps1
-   ```
+Give the AI the text of [docs/AI_GUIDE.md](docs/AI_GUIDE.md). It is one page and
+written for small, cheap models too. The agent also serves it at `GET /guide`.
 
-## API
-
-All endpoints require the bearer token. Bodies and responses are JSON.
-
-| Method | Path | Body / query | Returns |
-|---|---|---|---|
-| GET | `/health` | — | `ok`, `version`, `hostname` |
-| GET | `/system` | — | hostname, user, OS, arch, pid, uptime, cwd, exe, home |
-| POST | `/exec` | `command`, optional `shell` (`powershell`/`cmd`/`bash`/`sh`), `cwd`, `timeout_secs` (default 120, max 3600) | `exit_code`, `stdout`, `stderr`, `timed_out`, `duration_ms` |
-| GET | `/fs/list?path=` | — | entries with name, path, is_dir, size |
-| GET | `/fs/read?path=` | — | content (1 MiB cap), size, truncated flag |
-| POST | `/fs/write` | `path`, `content`, optional `append` | path, bytes written |
-| POST | `/fs/mkdir` | `path` | path, created |
-| POST | `/fs/delete` | `path`, optional `recursive` | path, deleted |
-| POST | `/fs/move` | `from`, `to` | from, to |
-| GET | `/processes` | — | process list output |
-| POST | `/process/kill` | `pid` | pid, exit_code, stdout, stderr |
-
-Examples:
+| Call | What it does |
+|---|---|
+| `POST /exec` | Runs PowerShell (or `cmd`) and returns output, errors and exit code |
+| `GET /see?window=chrome` | Lists what is in a window as text, with a ref for each control |
+| `POST /do` | Runs several steps: open, click, type, key, scroll, wait, run |
+| `POST /mcp` | The same as an MCP server (streamable HTTP) |
+| `GET /fs/find?name=` | Finds files by name in seconds |
+| `GET /screenshot?window=` | JPEG, for the rare case where text is not enough |
 
 ```bash
-BASE=https://<pc>.tailXXXX.ts.net
-AUTH="Authorization: Bearer $AGENT_TOKEN"
-
-curl -s -H "$AUTH" $BASE/health
-curl -s -H "$AUTH" $BASE/system
-curl -s -H "$AUTH" -X POST $BASE/exec \
-  -d '{"command":"Get-Service | Where-Object Status -eq Running | Select-Object -First 5 Name"}'
-curl -s -H "$AUTH" "$BASE/fs/list?path=C%3A%5CUsers"
-curl -s -H "$AUTH" -X POST $BASE/fs/write \
-  -d '{"path":"C:\\Temp\\note.txt","content":"hello"}'
+curl -H "Authorization: Bearer $TOKEN" $BASE/do -d '{"window":"Notepad","steps":[
+  {"do":"open","app":"notepad"},
+  {"do":"type","on":"text box","text":"Hello"},
+  {"do":"key","keys":"ctrl+s"}]}'
 ```
 
-Output is capped at 200 KB per stream; request bodies at 10 MB; file reads
-at 1 MiB. Commands that exceed `timeout_secs` are killed and reported with
-`timed_out: true`.
+What makes it work for weaker models:
+
+- Controls are found by name, and a wrong name gets a list of the right ones.
+- Every answer says what happened, what to do instead, and shows the new screen.
+- If several windows match a name it asks which one, instead of guessing.
+- Typing stops at once if another window takes the focus.
+- Sending the same failing request again gets a warning instead of a loop.
+- A slow or frozen app does not hold up the others. After a few seconds the
+  window is read from its picture instead, and long Word documents are read page
+  by page as they are on the screen.
+- A screenshot that shows nothing new is not sent again over MCP. A click in a
+  screenshot follows its window if that moved, and is refused if the window
+  changed size or another one is there now.
+- "Click this": with `mouse` as the window name, the answer starts with what is
+  under the mouse pointer.
+- Waiting ends as soon as the window has finished changing, so a wait that was
+  guessed too long costs nothing.
+- If you had unsent text in a chat box, it is put back after the AI has sent its
+  message.
+- Passwords are never shown.
+
+### All endpoints
+
+| Method | Path | Body or query |
+|---|---|---|
+| GET | `/guide`, `/health`, `/system` | |
+| POST | `/exec` | `command`; optional `shell`, `cwd`, `timeout_secs` (120, max 3600), `session`, `max_output` |
+| GET | `/windows` | |
+| GET | `/see` | `window`, `find`, `ocr` |
+| POST | `/do` | `steps`; optional `window`, `see`, `give_back_focus`, `front` (show the window once and leave it there) |
+| GET | `/screenshot` | `window` or whole screen, `max_width` |
+| GET | `/fs/find` | `name`; optional `folder` (your user folder), `max` (30) |
+| GET | `/fs/list`, `/fs/read` | `path` |
+| POST | `/fs/write` | `path`, `content`, optional `append` |
+| POST | `/fs/mkdir`, `/fs/delete`, `/fs/move` | `path`; `path`, `recursive`; `from`, `to` |
+| GET, POST | `/processes`, `/process/kill` | `pid` |
+| | `/observe`, `/uia-tree`, `/ui-tree`, `/click`, `/type`, `/key` | From version 0.1, kept for old clients |
+
+## With the Claude desktop app
+
+No installation and no Tailscale needed. Quit the Claude app, then:
+
+```powershell
+scripts\connect-claude.ps1   # once: connects both directions
+scripts\start.ps1            # starts the agent and the voice program
+```
+
+Open the Claude app again. Press the **Copilot key** (or Ctrl+Alt+M): Claude
+shows for a moment, its own voice mode starts, and your window comes back. When
+the sign says "Claude is listening", just talk, in any language Claude knows; no
+name is needed first. Press the key again to stop.
+
+A chat can only use this PC while Claude shows the PC's name and "Connected" next
+to the message box. Old chats lose that. If the open chat is not connected, the
+key starts a new one with a short first message (`chat_first` in `voice.json`).
+
+The window Claude works in comes to the front once and stays there. While you
+type or use the mouse yourself, it keeps working behind your windows instead.
+
+Claude gets the tools `powershell`, `see`, `do`, `find_files` and `screenshot`.
+Whether it asks before using them is set next to its message box ("Permission
+mode"). `start.ps1` asks for admin rights when it starts, for full control.
+
+In this mode your speech goes to Claude's servers and Claude hears everything
+said near the microphone. The `wake`, `ask_first` and `text_box` settings below
+are not used. To go back to speech recognition on this PC, set `voice_start` to
+`""` in `voice.json`.
+
+While `pc-voice` runs, the Copilot key no longer opens Copilot. To take it back,
+remove `copilot` from `hotkey` in `voice.json`.
+
+## Direct use, without Tailscale
+
+A program on **this PC** needs no network setup at all. It calls the agent
+directly and reads the token from its file:
+
+```powershell
+$H = @{ Authorization = "Bearer $(Get-Content C:\ProgramData\PcAgent\token.txt)" }
+Invoke-RestMethod http://127.0.0.1:8765/see -Headers $H
+Invoke-RestMethod http://127.0.0.1:8765/do -Method Post -Headers $H -Body '{"steps":[{"do":"open","app":"notepad"}]}'
+```
+
+An AI app that supports MCP servers gets the address `http://127.0.0.1:8765/mcp`
+and the same `Authorization` header.
+
+This works for apps that make the call from this PC. An AI that runs in the
+cloud cannot reach `127.0.0.1`; for that you need Tailscale or another HTTPS
+tunnel.
+
+## Working in the background
+
+- **Reading and clicking** do not take the focus from the window you are using.
+- **Minimized windows** are opened behind your other windows, because browsers
+  and Electron apps stop updating their text while minimized. A fully covered
+  browser window may flash for a moment for the same reason.
+- **Long text** (200 characters or more) and messages with several lines in chat
+  boxes are pasted. Your clipboard is put back afterwards and the text stays out
+  of the clipboard history. `"keyboard":true` types it instead.
+- **Chat and mail boxes, shortcuts and scrolling some apps** need the real
+  keyboard or mouse. Those bring the window to the front for about a second;
+  `"give_back_focus":true` then returns you to your window.
+- **Apps running as admin** can only be controlled if the agent runs as admin
+  too. `start.ps1` and the installer set that up. The agent then still opens
+  apps with your normal rights, except those that need admin rights themselves
+  (Task Manager, installers) and steps with `"admin":true`.
+- **UAC prompts and the lock screen** cannot be controlled. The agent says so
+  instead of failing silently.
+
+## Voice
+
+Press **Ctrl+Alt+M**. The chat app opens in the background and the microphone
+turns on. Press it again, or say "Muse, stop listening", to turn it off.
+
+While it runs, a sun is at the top of the screen: dark orange with a turning arc
+means it is starting, and **bright with a red light and a red glow means the
+microphone is on**. When there is something to say, it unrolls into a strip with
+the text and rolls up again. When you turn the microphone off, the sun goes away.
+If the app was using its own voice (`voice_start`), its window closes too, unless
+you were already in it when you turned the voice on; the app itself goes on
+running next to the clock. The same happens when the app ends its voice by itself.
+
+Drag the sun with the mouse to where you want it. Clicks elsewhere on the strip,
+and everything an AI clicks, go through it. Right-click the sun next to the clock
+to choose another symbol, to put it back at the top,
+or to show it all the time.
+
+- "**Muse**, open the calculator" is typed into the chat and sent.
+- Anything that does not start with the name is ignored and not stored.
+- Words like *delete*, *send* or *buy* are repeated on the strip, and sent only
+  after you say "yes".
+
+Speech is turned into text on this PC with OpenAI's Whisper (tiny.en, English).
+No audio leaves the PC. Commands meant for the assistant are written to
+`voice.log`.
+
+Settings are in `C:\ProgramData\PcAgent\voice.json`; restart pc-voice after
+changing them (tray icon, Quit, then start the `PcVoice` task).
+
+| Setting | Meaning |
+|---|---|
+| `hotkey` | For example `ctrl+alt+m`, `f9`, `win+shift+space` |
+| `app`, `app_args` | What to open: a Start menu name, or an exe and its arguments |
+| `window` | Part of the title of the chat window |
+| `text_box` | Name of the box to type in; `text box` finds the main one |
+| `wake` | Names it listens to. `[]` sends **everything** it hears |
+| `mode` | A control to pick first in apps with several modes, such as `radio Claude` |
+| `voice_start` | The app's own voice button, such as `button Use voice mode`. The shortcut then uses that instead of recognizing speech here |
+| `voice_stop` | The buttons that end it, such as `["button Stop", "button Cancel"]` |
+| `chat_ready` | What the app shows when the open chat can use this PC, such as `button MY-PC, Connected`. Empty: do not check |
+| `chat_new`, `chat_first` | The control that starts a new chat, and the first message to type there, for when `chat_ready` is missing |
+| `ask_first` | Words that need a spoken "yes". `[]` never asks |
+| `look` | The symbol: `sun`, `moon`, `crescent` or `planet` |
+| `circle_when_off` | `true` shows the symbol while the microphone is off, too |
+| `close_window` | `false` leaves the app's window open when its voice is turned off |
+| `place` | Where you dragged it, in pixels. `[]` is the top of the screen |
+| `answer_stop` | The app's button that ends an answer, such as `button Stop response`. Esc twice presses it |
+
+To use a chat site instead of an app, set `app` to your browser's exe,
+`app_args` to `--app=https://the-site` and `window` to a word in its title.
+
+To test the microphone without the chat app, run this and speak for 30 seconds:
+
+```powershell
+& "C:\ProgramData\PcAgent\pc-voice.exe" --test-mic | Out-Host
+```
+
+It shows every sentence it understood and what it would do with it. Nothing is
+sent or kept. `--check-mic` only shows how loud the microphone is.
+
+## Security
+
+This gives whoever holds the token **full control of the PC, with admin rights**.
+Use it on a test PC without personal mail, banking or main accounts.
+
+- **Network**: the agent listens on `127.0.0.1` only. Tailscale Serve is the only
+  way in from outside; limit it further with Tailscale ACLs.
+- **Token**: 32 random bytes in `C:\ProgramData\PcAgent\token.txt`, readable by
+  admins, SYSTEM and you. Any program running under your account can therefore
+  read it. To replace it, delete the file and run the installer again.
+- **Log**: every request goes to `agent-audit.log`. Typed text is left out.
+- **Emergency stop**: press **Esc twice** quickly. You hear a sound, the AI stops
+  in the middle of what it is doing, and nothing new starts for 10 seconds. The
+  AI is told that you stopped it. pc-voice turns the microphone off as well. This only applies while an AI is working, or
+  up to a minute after; otherwise Esc is just Esc. If a window that runs as
+  admin is in front, the agent only notices it when it runs as admin too.
+- **Kill switch**: create `C:\ProgramData\PcAgent\STOP`, or stop the `PcAgent` task.
+
+Versions before 0.2 did not manage to protect the token file: the permission
+command failed without a message, so other accounts on the PC could read it. If
+you installed one, delete `token.txt` and run the installer again.
+
+`scripts\setup-ssh.ps1` is a separate, optional way in over SSH. It gives admin
+access to the key written in the script. **Put your own public key there first.**
+
+## Finding problems
+
+Create an empty file `C:\ProgramData\PcAgent\DEBUG` (or install with
+`-DebugLog`), repeat what went wrong, and look at:
+
+- `agent-debug.log`: every request, every step with its time and the window in
+  front, and every answer
+- `voice.log`: every sentence it heard, how loud it was, and what it did with it
+
+Delete `DEBUG` when you are done. While it exists, the logs contain what was on
+the screen and **everything said near the microphone while it is on**. Typed text
+is left out, but the screen shown afterwards may contain it. Crashes are always
+recorded in `agent-debug.log`.
+
+## Speed
+
+Measured on a Windows 11 laptop, December 2026:
+
+| | |
+|---|---|
+| PowerShell command | 15–25 ms (version 0.1: 450 ms) |
+| PowerShell command in a session | 5–7 ms |
+| Read a web page | 45–65 ms |
+| Read VS Code | 75–135 ms; 0.5 s with a very long page open |
+| Read a fully covered browser window | 245 ms |
+| Spoken command to text | 0.4–1.6 s after you stop talking |
+| Memory | agent 48 MB plus 2 waiting PowerShells; voice 190 MB listening, 38 MB off |
 
 ## Configuration
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `AGENT_TOKEN` | — | bearer token (or use the file below) |
-| `AGENT_TOKEN_FILE` | — | file containing the bearer token |
-| `AGENT_BIND` | `127.0.0.1:8765` | listen address; keep on loopback |
-| `AGENT_AUDIT_LOG` | next to binary | audit log path |
-| `AGENT_STOP_FILE` | `STOP` next to binary | kill-switch file path |
+| `AGENT_TOKEN`, `AGENT_TOKEN_FILE` | `token.txt` in `--dir` | The token, or the file with it |
+| `AGENT_BIND` | `127.0.0.1:8765` | Listen address; keep it on loopback |
+| `AGENT_AUDIT_LOG`, `AGENT_STOP_FILE` | in `--dir` | Log and kill switch |
+| `AGENT_PS_POOL` | `2` | PowerShells kept ready |
 
-The agent refuses to start without a token of at least 16 characters, and
-warns loudly if bound beyond loopback.
+See `pc-agent --help` and `pc-voice --help`.
 
 ## Development
 
-```bash
-cargo test            # unit tests: JSON, auth compare, exec, timeout kill
-cargo build --release # target/release/pc-agent(.exe)
+```powershell
+cargo test --workspace     # with the GNU toolchain: cargo +stable-x86_64-pc-windows-gnu test ...
 ```
 
-The agent also runs on Linux (bash shell, `ps`, `kill`), which is how it is
-tested locally before Windows deployment. A GitHub Actions workflow that
-builds and tests on `windows-latest` and uploads `pc-agent.exe` as an
-artifact is included at `docs/ci/build-windows.yml`; move it to
-`.github/workflows/build-windows.yml` to enable it (creating workflow files
-needs a GitHub permission the automation app used for the initial upload
-does not hold).
-
-## Honest limitations
-
-- The PC must be powered on, awake and signed in (the task runs at logon).
-- This is system access, not GUI access: it cannot click through UAC
-  prompts, the Windows sign-in screen, or interact with the desktop session
-  visually. GUI work still needs a computer-control tool.
-- Admin power depends on the task's privilege level. "Highest privileges"
-  covers most system work; kernel-level and some protected-process actions
-  remain out of reach, as they should.
-- A leaked token is full machine access at agent privilege. Rotate by
-  deleting `token.txt` and re-running the installer; revoke by removing
-  tailnet access.
-
-## Roadmap
-
-- MCP wrapper exposing these endpoints as typed tools for AI clients.
-- Screenshot + input injection endpoints for the GUI gap.
-- Signed releases instead of CI artifacts.
-
-## Eyes: text first, screenshot last
-
-Screenshots burn vision tokens on every step. pc-agent observes the GUI as
-text first and only falls back to pixels when text cannot verify the state:
-
-| Route | Tool | Use when |
-|---|---|---|
-| `GET /windows` | Win32 window list | what is open / focused |
-| `GET /ui-tree?hwnd=` | Win32 child controls | classic apps (Notepad, Explorer, installers) |
-| `GET /uia-tree?hwnd=` | UI Automation tree | Chrome and modern/custom apps |
-| `GET /observe` | router: Win32 -> UIA -> screenshot | default observation, picks by task |
-| `GET /screenshot?max_width=1024` | downscaled JPEG | canvas, video, visual verification |
-| `POST /click` `/type` `/key` | SendInput | act on what the text tree found |
-
-Elements come back as compact refs: `@e12 Button "Send" [820,640]`, capped
-at 400 per window, password fields redacted. `/observe` returns
-`mode: text | uia | screenshot` plus `fallback_reason` when it had to use
-pixels, and every eyes endpoint reports `elapsed_ms`.
-
-Measured on a low-spec Windows 10 laptop (2026-12-23):
-
-- `/windows` 0.58 ms, `/observe` text mode 0.13 ms
-- `/uia-tree` on Chrome: 320 elements, 238 named, ~460 ms first call
-  (CacheRequest optimisation planned)
-- `/screenshot` fallback 65.8 ms, 56.7 KB JPEG at 1024 px
-- Agent idle RAM ~5 MB, exe ~647 KB
-
-Verified live: Notepad text extracted with no screenshot, Chrome page
-controls read through UI Automation, YouTube playback started and confirmed.
-
-## Build
-
-GitHub Actions (`build-windows`) builds and smoke-tests on a Windows runner
-and uploads `pc-agent.exe` as an artifact — install that artifact instead
-of compiling on a low-spec PC. Updates must use a detached scheduled-task
-updater (stop -> copy -> start): an updater run through the agent itself
-dies when it stops the agent.
-
+With the GNU toolchain, pc-voice needs a build path without spaces;
+`scripts\build.ps1` takes care of that. The agent also compiles without the
+Windows parts, for work on the HTTP and shell code.
 
 ## License
 
-Copyright 2026 Omkar Talathi.
-
-Licensed under the Apache License, Version 2.0. You may use, modify and
-distribute this software, including commercially, provided you keep the
-copyright and attribution notices intact, mark any changes you make, and
-include the license text. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
-
+Copyright 2026 Omkar Talathi. Apache License 2.0; see [LICENSE](LICENSE) and
+[NOTICE](NOTICE).

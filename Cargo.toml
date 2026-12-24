@@ -1,20 +1,57 @@
 [package]
 name = "pc-agent"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Token-authenticated remote agent for a personal test PC: shell, files, processes and system info over HTTP, designed to sit behind Tailscale."
+description = "Token-authenticated remote agent for a personal test PC: shell, files, processes, and text-first eyes and hands for GUI apps, designed to sit behind Tailscale."
 license = "Apache-2.0"
 
-# Zero external dependencies on purpose: one static binary, nothing to audit
-# in a supply chain, builds offline once the Rust toolchain is installed.
+# The voice app lives in voice/ as its own package, so its speech-recognition
+# dependencies never end up in the agent. Build it with: cargo build --release -p pc-voice
+[workspace]
+members = ["voice"]
+default-members = ["."]
+resolver = "2"
 
 [profile.release]
 strip = true
 lto = true
 codegen-units = 1
 
+# Two crates only: a JPEG encoder and Microsoft's official Windows bindings.
 [dependencies]
 jpeg-encoder = "0.6"
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.58", features = ["Win32_UI_Accessibility", "Win32_System_Com", "Win32_Foundation"] }
+windows = { version = "0.58", features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Globalization",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_Packaging_Appx",
+    "Win32_Storage_Xps",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

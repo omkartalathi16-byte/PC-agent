@@ -1,5 +1,5 @@
-# Remove pc-agent from this PC. Run in an ADMIN PowerShell.
-# Keeps the install directory (token, logs) unless -RemoveData is passed.
+# Remove pc-agent and pc-voice from this PC. Run in an ADMIN PowerShell.
+# Keeps the install directory (token, settings, logs) unless -RemoveData is passed.
 
 param(
     [string]$InstallDir = 'C:\ProgramData\PcAgent',
@@ -8,9 +8,13 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-Stop-ScheduledTask -TaskName 'PcAgent' -ErrorAction SilentlyContinue
-Unregister-ScheduledTask -TaskName 'PcAgent' -Confirm:$false -ErrorAction SilentlyContinue
-Get-Process pc-agent -ErrorAction SilentlyContinue | Stop-Process -Force
+foreach ($task in 'PcVoice', 'PcAgent') {
+    Stop-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
+    Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue
+}
+Get-Process pc-agent, pc-voice -ErrorAction SilentlyContinue |
+    Where-Object { $_.Path -like "$InstallDir\*" } |
+    ForEach-Object { Stop-Process -Id $_.Id -Force; $_.WaitForExit(5000) | Out-Null }
 
 if (Get-Command tailscale -ErrorAction SilentlyContinue) {
     tailscale serve --https=443 off 2>$null
@@ -19,7 +23,7 @@ if (Get-Command tailscale -ErrorAction SilentlyContinue) {
 
 if ($RemoveData -and (Test-Path $InstallDir)) {
     Remove-Item $InstallDir -Recurse -Force
-    Write-Host "Removed $InstallDir (including token and logs)."
+    Write-Host "Removed $InstallDir (including token, settings and logs)."
 } else {
-    Write-Host "Agent stopped and task removed. Data kept in $InstallDir (use -RemoveData to delete)."
+    Write-Host "Programs stopped and tasks removed. Data kept in $InstallDir (use -RemoveData to delete)."
 }
