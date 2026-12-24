@@ -2,7 +2,7 @@ name: build-windows
 
 on:
   push:
-    branches: [main, v0.2.0-test]
+    branches: [main, v0.2.0-test, antigravity-home-key]
   workflow_dispatch:
 
 jobs:
@@ -16,6 +16,8 @@ jobs:
         run: cargo build --release
       - name: Build pc-voice
         run: cargo build --release -p pc-voice
+      - name: Test pc-voice
+        run: cargo test --release -p pc-voice -- --nocapture
       - name: Smoke test agent on Windows
         shell: pwsh
         run: |

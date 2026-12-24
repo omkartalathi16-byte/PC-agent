@@ -83,6 +83,7 @@ pub fn parse_hotkey(text: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
             "win" | "windows" => mods |= MOD_WIN,
             _ if key.is_some() => return None,
             "space" => key = Some(0x20),
+            "home" => key = Some(0x24),
             _ => {
                 let mut c = part.chars();
                 key = match (c.next()?, c.as_str()) {
@@ -95,7 +96,7 @@ pub fn parse_hotkey(text: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
     }
     // A bare letter as a shortcut would swallow that letter everywhere.
     let bare = mods == MOD_NOREPEAT;
-    key.filter(|k| !bare || (0x70..=0x87).contains(k)).map(|k| (mods, k))
+    key.filter(|k| !bare || (0x70..=0x87).contains(k) || *k == 0x24).map(|k| (mods, k))
 }
 
 /// The Copilot key arrives as Win+Shift+F23.
@@ -152,7 +153,7 @@ pub fn run(hotkey: &str, look: Look, idle: bool, place: Option<(i32, i32)>, keep
     // One shortcut, or several with commas: "copilot, ctrl+alt+m".
     let copilot = hotkey.split(',').any(is_copilot);
     let keys = hotkey.split(',').filter(|k| !is_copilot(k)).map(|k| {
-        parse_hotkey(k).ok_or(format!("\"{}\" is not a shortcut key I understand; use copilot or something like ctrl+alt+m", k.trim()))
+        parse_hotkey(k).ok_or(format!("\"{}\" is not a shortcut key I understand; use copilot, home or something like ctrl+alt+m", k.trim()))
     });
     let keys = keys.collect::<Result<Vec<_>, _>>()?;
     let _ = EVENTS.set(events);
@@ -304,6 +305,9 @@ mod tests {
         assert_eq!(parse_hotkey("Ctrl+Alt+M"), Some((MOD_NOREPEAT | MOD_CONTROL | MOD_ALT, 'M' as u32)));
         assert_eq!(parse_hotkey("win + shift + space"), Some((MOD_NOREPEAT | MOD_WIN | MOD_SHIFT, 0x20)));
         assert_eq!(parse_hotkey("f9"), Some((MOD_NOREPEAT, 0x78)));
+        assert_eq!(parse_hotkey("home"), Some((MOD_NOREPEAT, 0x24)));
+        assert_eq!(parse_hotkey("Home"), Some((MOD_NOREPEAT, 0x24)));
+        assert_eq!(parse_hotkey("ctrl+home"), Some((MOD_NOREPEAT | MOD_CONTROL, 0x24)));
         assert!(is_copilot("Copilot") && is_copilot(" win + shift + f23") && !is_copilot("ctrl+alt+m"));
         for bad in ["m", "", "ctrl+", "ctrl+alt", "ctrl+a+b", "ctrl+f99", "ctrl+banana"] {
             assert_eq!(parse_hotkey(bad), None, "{bad}");
